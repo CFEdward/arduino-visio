@@ -14,6 +14,18 @@
                    Same object as the checkpoint just completed: ignored
                    (so lifting and replacing it is not a mistake).
                    No objective running: ignored (scan a card first).
+  - PAIR tags   -> sets of two tags, A and B, that must be scanned A first, then B.
+                   Every pair tag has its own sound, which always plays to the end
+                   before the success or error sound.
+                   A: plays A's sound and waits for its B.
+                   B right after its own A: plays B's sound, then the success sound.
+                   B of another pair while an A waits: B's sound, then the error sound,
+                     and the waiting A is forgotten.
+                   B with no A waiting (B before A): B's sound, then the error sound.
+                   Another A while an A waits: the new A replaces the old one.
+                   Same A again, or same B again right after its success: ignored
+                   (so lifting and replacing it is not a mistake).
+                   Pairs are separate from cards/objectives: neither affects the other.
   - Unknown or empty tag -> prints a message, no sound, nothing changes.
   Progress is kept in memory only: it is lost when the board restarts.
 
@@ -23,6 +35,9 @@
 
   SD CARD: FAT32, files in the main folder: 00001.mp3, 00002.mp3, 00003.mp3 ...
     00001 card A, 00002 swing, 00003 playhouse, 00004 sandbox, 00005 success, 00006 failure
+    00007 pair 1 A, 00008 pair 1 B, 00009 pair 2 A, 00010 pair 2 B, 00011 pair 3 A,
+    00012 pair 3 B, 00013 pair 4 A, 00014 pair 5 A
+    (pair 4 B uses 00003, pair 5 B uses 00004)
 
   Serial Monitor: 115200 baud (it shows what happens on every tap).
 */
@@ -39,6 +54,8 @@ int findCard(const String &code);
 int findObject(const String &code);
 void startObjective(int c);
 void handleObject(int o);
+bool findPairTag(const String &code, int &pair, bool &isA);
+void handlePairTag(int p, bool isA);
 void checkTables();
 
 #define PN532_SS 10
@@ -70,8 +87,25 @@ Card cards[] = {
   { "CARD01", 1, "Card A", { "LM01", "LM02", "LM03" } },
 };
 
+// PAIRS: two tags that must be scanned in order, A first, then B.
+//   description, code on tag A, A's sound, code on tag B, B's sound
+//   (sound 0 = no sound of its own; the success/error sound then plays at once)
+struct TagPair {
+  const char* meaning;
+  const char* codeA; uint16_t fileA;
+  const char* codeB; uint16_t fileB;
+};
+TagPair pairs[] = {
+  { "Pair 1", "PAIR1A",  7, "PAIR1B",  8 },
+  { "Pair 2", "PAIR2A",  9, "PAIR2B", 10 },
+  { "Pair 3", "PAIR3A", 11, "PAIR3B", 12 },
+  { "Pair 4", "PAIR4A", 13, "PAIR4B",  3 },   // B reuses playhouse
+  { "Pair 5", "PAIR5A", 14, "PAIR5B",  4 },   // B reuses sandbox
+};
+
 const uint16_t SUCCESS_SOUND = 5;  // all checkpoints done in the right order
-const uint16_t ERROR_SOUND   = 6;  // wrong object scanned -> everything resets
+const uint16_t ERROR_SOUND   = 6;  // wrong object scanned -> everything resets;
+                                   // also: pair tags scanned in the wrong order
 
 int  VOLUME = 20;                 // 0 (silent) ... 30 (max)
 bool STOP_WHEN_REMOVED = false;   // true  = sound stops when the tag is lifted
@@ -82,6 +116,7 @@ bool STOP_WHEN_REMOVED = false;   // true  = sound stops when the tag is lifted
 
 const int OBJECT_COUNT = sizeof(objects) / sizeof(objects[0]);
 const int CARD_COUNT   = sizeof(cards)   / sizeof(cards[0]);
+const int PAIR_COUNT   = sizeof(pairs)   / sizeof(pairs[0]);
 
 // ---------- Sound module (DY-SV5W) ----------
 void sendCommand(uint8_t cmd, uint8_t *data, uint8_t len) {
@@ -252,6 +287,9 @@ void onNewTag(const String &code, bool readOk) {
   int o = findObject(code);
   if (o >= 0) { handleObject(o); return; }
 
+  int p; bool isA;
+  if (findPairTag(code, p, isA)) { handlePairTag(p, isA); return; }
+
   Serial.print(F("Unknown code: ")); Serial.println(code);
 }
 
@@ -343,6 +381,79 @@ void handleObject(int o) {
   }
 }
 
+// ---------- Pairs (A then B) ----------
+int pendingPair  = -1;   // pair whose A was scanned and whose B is awaited, -1 = none
+int lastPairDone = -1;   // pair just completed (so putting its B back is ignored)
+
+bool findPairTag(const String &code, int &pair, bool &isA) {
+  for (int i = 0; i < PAIR_COUNT; i++) {
+    if (code == pairs[i].codeA) { pair = i; isA = true;  return true; }
+    if (code == pairs[i].codeB) { pair = i; isA = false; return true; }
+  }
+  return false;
+}
+
+// Plays the tag's own sound, then the cue once that sound has finished
+void playTagThenCue(uint16_t tagFile, uint16_t cue) {
+  if (tagFile != 0) {
+    playFile(tagFile);
+    playAfterCurrent(cue);
+  } else {
+    playFile(cue);
+  }
+}
+
+void handlePairTag(int p, bool isA) {
+  const TagPair &pr = pairs[p];
+
+  if (isA) {
+    if (pendingPair == p) {
+      Serial.print(F("Pair tag ")); Serial.print(pr.codeA);
+      Serial.println(F(" already scanned, waiting for its B tag."));
+      return;
+    }
+    if (pendingPair >= 0) {
+      Serial.print(F("(")); Serial.print(pairs[pendingPair].codeA);
+      Serial.println(F(" was waiting for its B tag; replaced)"));
+    }
+    pendingPair  = p;
+    lastPairDone = -1;
+    Serial.print(F("Pair tag ")); Serial.print(pr.codeA);
+    Serial.print(F(" = ")); Serial.print(pr.meaning);
+    Serial.print(F(" A -> now scan ")); Serial.println(pr.codeB);
+    if (pr.fileA != 0) playFile(pr.fileA);
+    return;
+  }
+
+  // B tag
+  if (pendingPair == p) {
+    Serial.print(F("Pair tag ")); Serial.print(pr.codeB);
+    Serial.print(F(" = ")); Serial.print(pr.meaning);
+    Serial.println(F(" B -> pair complete! B's sound, then success sound"));
+    playTagThenCue(pr.fileB, SUCCESS_SOUND);
+    pendingPair  = -1;
+    lastPairDone = p;
+    return;
+  }
+
+  if (pendingPair < 0 && lastPairDone == p) {
+    Serial.print(F("Pair tag ")); Serial.print(pr.codeB);
+    Serial.println(F(" ignored: this pair was just completed."));
+    return;
+  }
+
+  Serial.print(F("WRONG: pair tag ")); Serial.print(pr.codeB);
+  if (pendingPair < 0) {
+    Serial.print(F(" scanned before its A tag ")); Serial.print(pr.codeA);
+  } else {
+    Serial.print(F(" does not belong to ")); Serial.print(pairs[pendingPair].codeA);
+  }
+  Serial.println(F(" -> B's sound, then error sound. Scan an A tag to start again."));
+  playTagThenCue(pr.fileB, ERROR_SOUND);
+  pendingPair  = -1;
+  lastPairDone = -1;
+}
+
 // Prints a warning for every checkpoint that is not in the objects table
 // (a typo there would make the objective impossible to complete).
 void checkTables() {
@@ -356,6 +467,25 @@ void checkTables() {
         Serial.print(F("WARNING: card ")); Serial.print(cards[c].code);
         Serial.print(F(" uses checkpoint ")); Serial.print(cards[c].checkpoints[i]);
         Serial.println(F(", which is not in the objects table."));
+      }
+    }
+  }
+
+  // Pair codes must not be used by a card, an object or another pair tag:
+  // cards and objects are checked first, so such a pair tag would never be seen.
+  for (int p = 0; p < PAIR_COUNT; p++) {
+    const char *codes[2] = { pairs[p].codeA, pairs[p].codeB };
+    for (uint8_t k = 0; k < 2; k++) {
+      String code = codes[k];
+      int q; bool isA;
+      // findPairTag returns the FIRST tag with this code: if that is not this
+      // tag, the code is used twice
+      findPairTag(code, q, isA);
+      bool clash = findCard(code) >= 0 || findObject(code) >= 0 ||
+                   q != p || isA != (k == 0);
+      if (clash) {
+        Serial.print(F("WARNING: pair tag code ")); Serial.print(code);
+        Serial.println(F(" is used more than once."));
       }
     }
   }
